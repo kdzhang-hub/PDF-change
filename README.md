@@ -56,6 +56,7 @@ node scripts/check_text_geometry.cjs
 
 ## 文档
 
+- [项目交接报告](docs/handoff.md)：功能范围、验收结果、接手步骤和后续优先级。
 - [市场与技术调研](docs/research.md)：2026-10-26 的合并报告，保留原始时间和证据范围。
 - [历次功能与验收记录](docs/validation-history.md)：清理前 README 的完整记录，包含字距、整词文字、彩底分层等各轮结果与限制。
 - [本轮清理与重构记录](docs/cleanup-20261105.md)。
