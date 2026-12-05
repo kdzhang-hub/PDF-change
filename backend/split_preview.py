@@ -112,7 +112,7 @@ def apply_preview(project,page,layer_id,request):
 
 def apply_backdrop(project,page,layer,preview,request):
     from .raster import read_image
-    from .models import uid
+    from .models import uid,PathCommand
     if request.candidate_ids!=[0]:raise ValueError('请选择完整前景候选')
     source=read_image(project,layer.asset)
     if any(read_image(project,preview[key]).shape!=source.shape for key in ('foreground','background')):
@@ -121,6 +121,12 @@ def apply_backdrop(project,page,layer,preview,request):
     base.name=layer.name+' · 独立背景';base.restoration_asset=layer.restoration_asset or layer.asset
     base.source='local-backdrop-background';base.inferred=True;base.edited=True;base.needs_review=True;base.group_id=None
     base.notes=['可见彩底拟合并补全被遮挡区域，属于本地推断，不代表原隐藏内容；可整体移动或换底色']
+    native=preview.get('quality',{}).get('native_background')
+    if native:
+        base.kind='path';base.asset=None;base.content_role='auto';base.stroke=None;base.fill=native['colors'][0]
+        base.fill_gradient=native['colors'];base.fill_gradient_positions=native['positions'];base.fill_gradient_angle=native['angle']
+        base.path=[PathCommand(op='M',points=[0,0]),PathCommand(op='L',points=[base.width,0]),PathCommand(op='L',points=[base.width,base.height]),PathCommand(op='L',points=[0,base.height]),PathCommand(op='Z',points=[])]
+        base.notes.append('平滑彩底已还原为一个原生渐变形状，可修改色点、方向与透明度')
     foreground=layer.model_copy(deep=True);foreground.id=uid();foreground.parent_id=base.id;foreground.group_id=None
     foreground.name=request.name.strip() or '完整前景';foreground.asset=preview['foreground'];foreground.restoration_asset=foreground.asset
     foreground.mask=preview['candidates'][0]['mask'];foreground.z=layer.z+.001

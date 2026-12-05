@@ -19,9 +19,11 @@ def available():
 
 
 def target(layer):
-    # Native PDF text object bounds include font layout metrics. Raster
-    # text-group bounds describe visible ink; only those justify ink fitting.
-    return eligible(layer) and layer.visible and layer.source=='pdf-text-group' and bool(layer.source_ink_bbox)
+    # Text groups and OCR supply visible ink bounds. Native PDF text can have
+    # typographic bounds instead and uses the separate native layout path.
+    return (eligible(layer) and layer.visible and layer.opacity>0
+            and layer.source in ('pdf-text-group','local-ocr')
+            and bool(layer.source_ink_bbox))
 
 
 def render_probe(folder):
@@ -68,14 +70,14 @@ def prepare(project,pages,folder):
         report['warnings'].append('部分含还原字体、复杂特效或字距的随框艺术字使用文字框，Word横向字形适配需核对；内容、字体和特效保留')
     if not targets:return copies,report
     if not available():
-        report['warnings'].append('未检测到本机 Word，艺术字未进行 Word 字形校准，请核对导出位置')
+        report['warnings'].append('未检测到本机 Word，部分文字未进行 Word 字形校准，请核对导出位置')
         return copies,report
     from .fonts import installed_map
     known=installed_map()
     missing=[layer for layer in targets if layer.font.replace(' ','').lower() not in known]
     if missing:
         report['skipped'].extend(layer.id for layer in missing)
-        report['warnings'].append('部分艺术字字体未安装，已保留原位置；请安装字体或在属性中替换')
+        report['warnings'].append('部分文字字体未安装，已保留原位置；请安装字体或在属性中替换')
         missing_ids={id(layer) for layer in missing};targets=[layer for layer in targets if id(layer) not in missing_ids]
     if not targets:return copies,report
     folder.mkdir(parents=True,exist_ok=True)
@@ -117,6 +119,6 @@ def prepare(project,pages,folder):
         (folder/'failure.txt').write_text(str(exc),encoding='utf-8')
         return [page.model_copy(deep=True) for page in pages],report
     for page in copies:page.layers=[fitted.get(layer.id,layer) for layer in page.layers]
-    if report['skipped']:report['warnings'].append('部分艺术字的字形测量不可靠，已保留原位置，请核对')
+    if report['skipped']:report['warnings'].append('部分文字的字形测量不可靠，已保留原位置，请核对')
     (folder/'measurements.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     return copies,report

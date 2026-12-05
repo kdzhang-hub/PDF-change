@@ -10,6 +10,7 @@ from pptx.enum.text import MSO_ANCHOR
 from .models import PageScene
 from .store import asset_path
 from .image_assets import picture_source
+from .gradients import shape_gradient_stops
 
 
 def element(tag,**attributes):
@@ -126,13 +127,19 @@ def export_pptx(project,pages: list[PageScene],output: Path,on_page=None):
                 geom.append(element('a:rect',l='0',t='0',r='r',b='b'))
                 paths=element('a:pathLst')
                 path=element('a:path',w=max(1,round(layer.width*1000)),h=max(1,round(layer.height*1000)),
-                             fill='norm' if layer.fill else 'none',stroke='1' if layer.stroke else '0')
+                             fill='norm' if layer.fill or layer.fill_gradient else 'none',stroke='1' if layer.stroke else '0')
                 for cmd in layer.path:
                     node=element({'M':'a:moveTo','L':'a:lnTo','C':'a:cubicBezTo','Z':'a:close'}[cmd.op])
                     for i in range(0,len(cmd.points),2): node.append(element('a:pt',x=round(cmd.points[i]*1000),y=round(cmd.points[i+1]*1000)))
                     path.append(node)
                 paths.append(path); geom.append(paths); sp.append(geom)
-                if layer.fill: solid(sp,layer.fill,layer.opacity*layer.fill_opacity)
+                if layer.fill_gradient:
+                    gradient=element('a:gradFill',rotWithShape='1');stops=element('a:gsLst')
+                    for position,color in shape_gradient_stops(layer):
+                        stop=element('a:gs',pos=round(position*100000));rgb=element('a:srgbClr',val=color[1:])
+                        rgb.append(element('a:alpha',val=round(layer.opacity*layer.fill_opacity*100000)));stop.append(rgb);stops.append(stop)
+                    gradient.append(stops);gradient.append(element('a:lin',ang=round((layer.fill_gradient_angle%360)*60000),scaled='0'));sp.append(gradient)
+                elif layer.fill: solid(sp,layer.fill,layer.opacity*layer.fill_opacity)
                 else: sp.append(element('a:noFill'))
                 line=element('a:ln',w=round(layer.stroke_width*scale*12700),cap='flat')
                 if layer.stroke: solid(line,layer.stroke,layer.opacity*layer.stroke_opacity)

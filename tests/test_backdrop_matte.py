@@ -42,6 +42,7 @@ def test_soft_alpha_foreground_and_hidden_background_are_separate_without_source
     cut,base,quality=propose(image)
     assert np.array_equal(image,before) and quality['ssim']>=.98
     assert quality['soft_pixels']>0 and cut.shape==base.shape==image.shape
+    assert quality['native_background'] and quality['native_background']['ssim']==quality['ssim']
     assert np.max(np.abs(base[:,:,:3].astype(float)-known_background))<3
     interior=cv2.erode(np.uint8(known_alpha==1),np.ones((7,7),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
     assert np.all(cut[:,:,3][interior]==255) and np.array_equal(cut[:,:,:3][interior],image[:,:,:3][interior])
@@ -81,7 +82,9 @@ def test_preview_is_read_only_and_apply_keeps_two_whole_planes_and_geometry():
         assert all(getattr(item,key)==getattr(layer,key) for key in ('x','y','width','height','rotation'))
         assert item.inferred and item.edited and item.needs_review and item.asset!=layer.asset
     assert result.layers[0].source=='local-backdrop-background' and result.layers[1].z>layer.z
-    assert np.all(raster.read_image(project,result.layers[0].asset)[:,:,3]==255)
+    assert result.layers[0].kind=='path' and result.layers[0].asset is None
+    assert len(result.layers[0].fill_gradient)==2 and result.layers[0].fill_gradient_angle==90
+    assert np.all(raster.read_image(project,draft['background'])[:,:,3]==255)
     assert hashlib.sha256(store.asset_path(project,layer.asset).read_bytes()).hexdigest()==digest
     assert page.model_dump()==before
 

@@ -59,7 +59,36 @@ def propose(image):
     composed=np.uint8(np.round(cut[:,:,:3]*alpha[:,:,None]+base[:,:,:3]*(1-alpha[:,:,None])))
     quality=float(structural_similarity(image[:,:,:3],composed,channel_axis=2,data_range=255))
     if quality<.98:raise ValueError('彩底分层重合外观未通过0.98门槛，保留原素材，请用局部遮罩校正')
-    return cut,base,{'ssim':quality,'background_plane':coef.tolist(),'soft_pixels':int(np.count_nonzero((alpha>0)&(alpha<1)))}
+    native=native_background(base);bitmap_quality=quality
+    if native:
+        colors=np.array([[int(color[i:i+2],16) for i in (1,3,5)] for color in native['colors']])
+        position=(np.arange(h)+.5)/h
+        native_rgb=np.uint8(np.round(colors[0]*(1-position[:,None,None])+colors[1]*position[:,None,None]))
+        native_rgb=np.broadcast_to(native_rgb,(h,w,3))
+        rendered=np.uint8(np.round(cut[:,:,:3]*alpha[:,:,None]+native_rgb*(1-alpha[:,:,None])))
+        native_quality=float(structural_similarity(image[:,:,:3],rendered,channel_axis=2,data_range=255))
+        if native_quality>=.98:
+            base[:,:,:3]=native_rgb;quality=native_quality;native['ssim']=native_quality
+        else:native=None
+    return cut,base,{'ssim':quality,'background_plane':coef.tolist(),'soft_pixels':int(np.count_nonzero((alpha>0)&(alpha<1))),
+                    'bitmap_ssim':bitmap_quality,'native_background':native}
+
+
+def native_background(image,tolerance=2):
+    """Fit one native vertical gradient only when all visible raster samples agree.
+
+    Unlike contour-guided texture repair this cannot encode a subject silhouette.
+    Pixel centres are compared with the native shape's boundary colour stops.
+    """
+    if image.ndim!=3 or image.shape[2]!=4 or min(image.shape[:2])<2 or np.any(image[:,:,3]!=255):return None
+    rgb=image[:,:,:3].astype(float);h,w=rgb.shape[:2]
+    top=np.median(rgb[0],axis=0);bottom=np.median(rgb[-1],axis=0);step=(bottom-top)/(h-1)
+    start=np.clip(np.round(top-step/2),0,255);end=np.clip(np.round(bottom+step/2),0,255)
+    position=(np.arange(h)+.5)/h;predicted=start[None,None,:]*(1-position[:,None,None])+end[None,None,:]*position[:,None,None]
+    error=float(np.max(np.abs(rgb-predicted)))
+    if error>tolerance:return None
+    colors=['#'+''.join(f'{int(v):02x}' for v in color) for color in (start,end)]
+    return {'colors':colors,'positions':[0,1],'angle':90,'max_pixel_error':error}
 
 
 def comparison(cut,background):

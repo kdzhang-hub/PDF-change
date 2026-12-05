@@ -1,6 +1,6 @@
 const fs=require('fs');
 const path=require('path');
-const {chromium}=require('C:/Users/35100/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {chromium}=require('../frontend/node_modules/playwright');
 const root=path.resolve(__dirname,'..');
 const output=path.join(root,'deliverables');fs.mkdirSync(output,{recursive:true});
 (async()=>{

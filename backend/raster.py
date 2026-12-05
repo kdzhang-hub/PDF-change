@@ -66,6 +66,72 @@ def text_removal_mask(roi,ink,background):
     return cv2.dilate(removal.astype(np.uint8),np.ones((3,3),np.uint8))>0
 
 
+def ocr_foreground(roi,background):
+    """Include other glyph colours without absorbing a stripe or backdrop.
+
+    OCR can return one line containing a coloured label and black values. A
+    single dominant-colour mask clips that line's bounds and leaves old ink.
+    Only add components with glyph-sized height and width, in the same band.
+    This is used after a text detection, never to split artwork into objects.
+    """
+    ink,color=text_foreground(roi,background,min_extent=(.35,.4))
+    if not ink.any():return ink,color,False
+    height,width=ink.shape
+    count,labels,stats,_=cv2.connectedComponentsWithStats(ink.astype(np.uint8),8)
+    rules=[]
+    for owner in range(1,count):
+        _,_,w,h,_=stats[owner]
+        if w>=width*.8 and h<=height*.12 and w>=h*10:
+            rules.append(owner)
+    if rules:
+        without_rules=ink&~np.isin(labels,rules)
+        rows=np.flatnonzero(without_rules.any(axis=1))
+        if len(rows) and np.ptp(rows)+1>=height*.4:
+            ink=without_rules
+    ys,_=np.where(ink)
+    low=max(0,ys.min()-round(height*.15));high=min(height,ys.max()+1+round(height*.15))
+    pixels=roi.reshape(-1,3);quant=pixels//16
+    colors,counts=np.unique(quant,axis=0,return_counts=True)
+    distance=np.linalg.norm(colors.astype(float)*16+8-background,axis=1)
+    quality=distance*np.sqrt(counts);quality[distance<40]=0
+    combined=ink.copy();mixed=False
+    for index in np.argsort(quality)[::-1][:16]:
+        if quality[index]<=0:break
+        shade=np.median(pixels[np.all(quant==colors[index],axis=1)],axis=0)
+        if np.linalg.norm(shade-color)<45:continue
+        # Antialiasing shades of one colour lie on the same background ray.
+        # They do not establish a second colour or justify extending a mask.
+        ray=color.astype(float)-background
+        ratio=float((shade-background)@ray)/max(1,float(ray@ray))
+        if ratio>0 and np.linalg.norm(shade-background-ratio*ray)<25:continue
+        contrast=max(1,np.linalg.norm(shade-background))
+        candidate=(np.linalg.norm(roi.astype(float)-shade,axis=2)<min(90,contrast*.4))
+        candidate&=np.linalg.norm(roi.astype(float)-background,axis=2)>25
+        count,labels,stats,_=cv2.connectedComponentsWithStats(candidate.astype(np.uint8),8)
+        accepted=np.zeros_like(ink)
+        for owner in range(1,count):
+            x,y,w,h,area=stats[owner]
+            if h<height*.4 or w>height*2.5 or w>h*6 or area<3:continue
+            if y<low or y+h>high:continue
+            accepted|=labels==owner
+        if accepted.any():
+            radius=max(1,round(height*.6))
+            near=cv2.dilate(accepted.astype(np.uint8),np.ones((1,radius*2+1),np.uint8))>0
+            # Detached CJK strokes can be as wide as one glyph. Require
+            # support in both axes, rather than dropping the top of a label.
+            dy=max(1,round(height*.2));dx=max(1,round(height*.15))
+            stroke_near=cv2.dilate(accepted.astype(np.uint8),np.ones((dy*2+1,dx*2+1),np.uint8))>0
+            for owner in range(1,count):
+                _,y,w,h,area=stats[owner]
+                if h>height*.55 or w>height*1.1 or area<2 or y<low or y+h>high:continue
+                component=labels==owner
+                support=(near|stroke_near) if max(w,h)<=height*.35 else stroke_near
+                if np.any(component&support):accepted|=component
+        if np.any(accepted&~combined):
+            combined|=accepted;mixed=True
+    return combined,color,mixed
+
+
 def transparent_text_removal(alpha,ink):
     """Clear coloured outlines only when connected to a detected glyph core."""
     visible=alpha>0
@@ -246,7 +312,7 @@ def restore_ocr_text(layer,image,records):
         dominant=colors[counts.argmax()]
         background=np.median(samples[np.all(samples//16==dominant,axis=1)],axis=0)
         difference=np.linalg.norm(roi.astype(float)-background,axis=2)
-        ink,ink_color=text_foreground(roi,background,min_extent=(.35,.4))
+        ink,ink_color,multicolor=ocr_foreground(roi,background)
         if ink.sum()<3:
             layer.recognized_text=(layer.recognized_text+'\n'+text).strip()[:4000]
             warnings.append('已识别文字但字形前景不可靠，原字保留，请局部校正')
@@ -262,24 +328,44 @@ def restore_ocr_text(layer,image,records):
         fontfile=Path('C:/Windows/Fonts/msyh.ttc' if font=='Microsoft YaHei' else 'C:/Windows/Fonts/arial.ttf')
         estimated=h*.78
         tx=x;ty=y;bold=False;italic=False;spacing_note=[]
+        if multicolor:
+            spacing_note.append('同行多色字形保留为一个文字对象，请对照原稿检查残影与分段配色')
+        from .ocr_latin_glyphs import correct as verify_latin_glyphs,restore_label_separator
+        # OCR can crop the descender of an inline pipe. Retain the detector's
+        # horizontal limits and inspect the already-available vertical margin.
+        restored=restore_label_separator(text,context[:,x-left:x-left+w],background)
+        if restored!=text:
+            text=restored
+            spacing_note.append('按原图笔画恢复短标签内的竖分隔符，请对照原稿')
+        verified=verify_latin_glyphs(text,roi,background)
+        if verified!=text:
+            text=verified
+            spacing_note.append('易混字符已按原图字形校正，请对照原稿')
         if fontfile.exists():
             import fitz
+            fit=None
+            if len(text)<=100:
+                from .ocr_punctuation import correct_printed as verify_punctuation
+                from .text_recovery import fit_font,fit_with_word_spaces
+                bounds=np.s_[ys.min():ys.max()+1,xs.min():xs.max()+1]
+                glyph=ink[bounds].astype(np.uint8)*255
+                fit=fit_font(text,glyph)
+                raw_text=text
+                text,fit=verify_punctuation(text,roi[bounds],glyph,background,fit)
+                if text!=raw_text:
+                    spacing_note.append('按原图相邻字形和间距校正标点，请对照原稿')
+                raw_text=text
+                text,fit=fit_with_word_spaces(text,glyph,fit)
+                if text!=raw_text:spacing_note.append(f'根据原图间隙与字形匹配补回空格；OCR原文：{raw_text}')
             measure=ImageFont.truetype(str(fontfile),1000)
             bbox=measure.getbbox(text,anchor='ls')
             estimated=min((xs.max()-xs.min()+1)*1000/max(1,measure.getlength(text)),(ys.max()-ys.min()+1)*1000/max(1,bbox[3]-bbox[1]))
             baseline=y+ys.min()-bbox[1]*estimated/1000
             tx=x+xs.min()-bbox[0]*estimated/1000
             ty=baseline-(fitz.Font(fontfile=str(fontfile)).ascender-.14)*estimated
-            if len(text)<=100:
-                from .text_recovery import fit_font,fit_with_word_spaces
-                glyph=(ink.astype(np.uint8)*255)[ys.min():ys.max()+1,xs.min():xs.max()+1]
-                fit=fit_font(text,glyph)
-                raw_text=text
-                text,fit=fit_with_word_spaces(text,glyph,fit)
-                if text!=raw_text:spacing_note=[f'根据原图间隙与字形匹配补回空格；OCR原文：{raw_text}']
-                if fit and fit['score']>=.75:
-                    font=fit['font'];bold=fit['bold'];italic=fit['italic'];estimated=fit['pixel_size']
-                    tx=x+xs.min();ty=y+ys.min()+fit['baseline']-(fitz.Font(fontfile=fit['file']).ascender-.14)*estimated
+            if fit and fit['score']>=.75:
+                font=fit['font'];bold=fit['bold'];italic=fit['italic'];estimated=fit['pixel_size']
+                tx=x+xs.min();ty=y+ys.min()+fit['baseline']-(fitz.Font(fontfile=fit['file']).ascender-.14)*estimated
         text_layers.append(LayerElement(kind='text',name=text[:24],text=text,
             x=layer.x+tx*sx,y=layer.y+ty*sy,width=max(w*sx*1.1,1),height=max(h*sy*1.5,1),
             font=font,color=text_color,bold=bold,italic=italic,font_size=max(1,estimated*sy),z=layer.z+.5+len(text_layers)*.0001,
@@ -377,6 +463,11 @@ def auto_image(project, layer,segment=True):
     if not segment:
         layer.needs_review=True
         return [layer,*text_layers,*marks],warnings
+    from .flat_layout import restore as restore_flat_layout
+    layout=restore_flat_layout(project,layer,work)
+    if layout:
+        warnings.append('已分离可确认的照片、图标、装饰和背景；请检查剩余细节及遮挡关系')
+        return [*layout,*text_layers,*marks],warnings
     geometry=[]
     try:
         from .geometry_recovery import recover_circles

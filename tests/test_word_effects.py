@@ -49,10 +49,11 @@ def test_word_ink_fit_uses_actual_metrics_and_rejects_clipped_or_wrong_bounds():
         assert calibration.fit_measurement(layer,bounds,20) is None
 
 
-def test_calibration_only_fits_unmodified_visible_ink_groups():
+def test_calibration_only_fits_unmodified_visible_ink_groups_and_ocr():
     layer=title();assert calibration.target(layer)
-    for update in ({'source':'pdf-native'},{'source':'local-ocr'},{'locked':True},{'edited':True},
-                   {'rotation':15},{'visible':False},{'source_ink_bbox':None},{'text':'A\nB'}):
+    assert calibration.target(layer.model_copy(update={'source':'local-ocr'}))
+    for update in ({'source':'pdf-native'},{'locked':True},{'edited':True},
+                   {'rotation':15},{'visible':False},{'opacity':0},{'source_ink_bbox':None},{'text':'A\nB'}):
         assert not calibration.target(layer.model_copy(update=update))
 
 
@@ -82,10 +83,13 @@ def test_missing_fonts_do_not_trigger_word_or_measure_substitutes(tmp_path,monke
     assert copies[0].model_dump()==page.model_dump() and report['skipped']==[page.layers[0].id]
 
 
-def test_word_probe_fits_export_copy_but_keeps_manual_and_native_objects(tmp_path,monkeypatch):
+@pytest.mark.parametrize('source',['pdf-text-group','local-ocr'])
+def test_word_probe_fits_export_copy_but_keeps_manual_and_native_objects(tmp_path,monkeypatch,source):
     import fitz
     from backend import fonts
-    project=store.create('fit-copy');layer=title();manual=title(edited=True);native=title().model_copy(update={'source':'pdf-native'})
+    project=store.create('fit-copy');layer=title().model_copy(update={'source':source})
+    manual=layer.model_copy(update={'edited':True,'id':'manual'})
+    native=title().model_copy(update={'source':'pdf-native'})
     page=PageScene(index=0,width=300,height=200,original='none',status='ready',layers=[layer,manual,native])
     before=page.model_dump()
     monkeypatch.setattr(calibration,'available',lambda:True)

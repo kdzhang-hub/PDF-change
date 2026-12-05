@@ -1,11 +1,10 @@
 """Measure real Office glyph placement; do not guess a universal ascent offset."""
-from pathlib import Path
 from functools import lru_cache
-import json,subprocess,os,math
+import json,subprocess,os
 import numpy as np
 import fitz,pypdfium2 as pdfium,pypdfium2.raw as raw
 from PIL import Image
-from .models import PageScene,LayerElement
+from .models import PageScene
 from .store import project_dir,ROOT
 from .export import export_pptx
 
@@ -131,12 +130,23 @@ def calibrate_page(project,page,rebuild_native=False):
     """Use a copy so an unavailable/failed Office never partially moves a page."""
     candidate=page.model_copy(deep=True)
     measurements=calibrate(project,[candidate])
+    from .raster_text_registration import register
+    positions=register(project,[candidate],'pptx',{row['id'] for row in measurements})
+    adjusted={row['id']:row for row in positions}
+    for row in measurements:
+        if row['id'] in adjusted:
+            row['raster_registration']=adjusted[row['id']]
+    if positions:
+        folder=project_dir(project)/'font-calibration'
+        (folder/'measurements.json').write_text(json.dumps(measurements,ensure_ascii=False,indent=2),'utf-8')
     from .native_text_layout import calibrate as calibrate_native_layout
     candidate,diagnostics=calibrate_native_layout(project,candidate,force=rebuild_native)
     measured_ids={row['id'] for row in measurements}
+    previous_layers={layer.id:layer for layer in page.layers}
+    diagnosed_ids={row['id'] for row in diagnostics}
     for layer in candidate.layers:
-        previous=next((l for l in page.layers if l.id==layer.id),None)
+        previous=previous_layers.get(layer.id)
         if (layer.id not in measured_ids and layer.text_layout and previous
-                and layer.text_layout!=previous.text_layout and any(row['id']==layer.id for row in diagnostics)):
+                and layer.text_layout!=previous.text_layout and layer.id in diagnosed_ids):
             measurements.append({'id':layer.id,'font':layer.font,'text':layer.text,'native_layout':True})
     return candidate,measurements

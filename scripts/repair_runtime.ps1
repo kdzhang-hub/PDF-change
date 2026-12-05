@@ -15,10 +15,12 @@ New-Item -ItemType Directory -Path $backupRoot | Out-Null
 $newConfig=[regex]::Replace($oldConfig,'(?m)^home = .*',('home = '+(Split-Path -Parent $basePython)))
 $newConfig=[regex]::Replace($newConfig,'(?m)^executable = .*',('executable = '+$basePython))
 [IO.File]::WriteAllText($configPath,$newConfig,(New-Object Text.UTF8Encoding($false)))
-& (Join-Path $projectRoot '.venv\Scripts\python.exe') -c "import sys,fitz,cv2,numpy,pptx,fastapi,skimage;print(sys.version);print('Project native dependencies imported successfully')"
-if($LASTEXITCODE -ne 0){
+try{
+ & (Join-Path $projectRoot '.venv\Scripts\python.exe') -c "import sys,fitz,cv2,numpy,pptx,fastapi,skimage;print(sys.version);print('Project native dependencies imported successfully')"
+ if($LASTEXITCODE -ne 0){throw 'Native dependency import check failed.'}
+}catch{
  [IO.File]::WriteAllText($configPath,$oldConfig,(New-Object Text.UTF8Encoding($false)))
- throw 'Interpreter check failed; original virtual environment configuration restored.'
+ throw ('Interpreter check failed; original virtual environment configuration restored. '+$_.Exception.Message)
 }
 [IO.File]::WriteAllText((Join-Path $backupRoot 'pyvenv.cfg.after'),$newConfig,(New-Object Text.UTF8Encoding($false)))
 Write-Output ('Recovered project environment; preserved original configuration at '+$backupRoot)

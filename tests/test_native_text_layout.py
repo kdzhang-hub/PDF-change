@@ -78,6 +78,21 @@ def test_environment_failure_keeps_natural_text_and_never_calls_cloud(source_cas
     assert not store.budget()['calls']
 
 
+def test_multi_layer_calibration_reads_source_page_once(source_case,monkeypatch):
+    project,page=source_case
+    page.layers.append(page.layers[0].model_copy(update={'id':'second-text'},deep=True))
+    calls=[];original=fitz.Page.get_text
+    def counted(source_page,option='text',*args,**kwargs):
+        if option=='rawdict':calls.append(source_page.number)
+        return original(source_page,option,*args,**kwargs)
+    def unavailable(*args):raise RuntimeError('Office unavailable')
+    monkeypatch.setattr(fitz.Page,'get_text',counted)
+    monkeypatch.setattr(native_text_layout,'render',unavailable)
+    result,_=native_text_layout.calibrate(project,page)
+    assert calls==[0]
+    assert [layer.text for layer in result.layers]==['Hello','Hello']
+
+
 def test_locked_and_manual_content_are_never_remeasured(source_case,monkeypatch):
     project,page=source_case
     def forbidden(*args):raise AssertionError('Manual content must not be probed')

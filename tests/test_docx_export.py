@@ -3,7 +3,7 @@ from lxml import etree as E
 import numpy as np
 import pytest
 from backend import store,export_worker
-from backend.models import PageScene,LayerElement,PathCommand,uid
+from backend.models import PageScene,LayerElement,NativeTextLayout,PathCommand,TextLayout,uid
 from backend.raster import save_image
 from backend.export_docx import export_docx,NS
 
@@ -38,6 +38,21 @@ def test_docx_snapshot_worker_and_invalid_format(tmp_path):
     assert export_worker.build(project,token,'docx')==output
     with pytest.raises(ValueError):export_worker.paths(project,token,'../file')
     with pytest.raises(ValueError):export_docx(project,[page.model_copy(update={'status':'pending'})],tmp_path/'pending.docx')
+
+
+def test_word_ocr_spacing_preserves_automatic_script_spacing_and_native_runs(tmp_path):
+    project=store.create('mixed spacing')
+    text=LayerElement(kind='text',name='label',x=20,y=30,width=160,height=25,
+                      text='报告 V1',font='SimSun',font_size=12,source='local-ocr')
+    text.text_layout=TextLayout(text=text.text,font=text.font,font_size=text.font_size,
+                                positions=[(10*i,12) for i in range(len(text.text))],
+                                docx=NativeTextLayout(spacing=[0,.4,0,-.2,0]))
+    page=PageScene(index=0,width=200,height=180,original='none',status='ready',layers=[text])
+    with zipfile.ZipFile(export_docx(project,[page],tmp_path/'word.docx')) as out:
+        document=E.fromstring(out.read('word/document.xml'))
+    assert document.xpath('//w:txbxContent//w:t/text()',namespaces=NS)==list(text.text)
+    assert document.xpath('//w:txbxContent//w:rPr/w:spacing/@w:val',namespaces=NS)==['8','-4']
+    assert not document.xpath('//w:autoSpaceDE|//w:autoSpaceDN',namespaces=NS)
 
 
 def test_word_rotation_keeps_scene_top_left_origin(tmp_path):
@@ -81,3 +96,44 @@ def test_word_transparency_stays_native_for_upright_and_rotated_text(tmp_path):
         assert document.xpath('//w14:alpha/@w14:val',namespaces=NS)==['40000','100000']
         assert document.xpath('//w:txbxContent//w:t/text()',namespaces=NS)==['Partial opacity','Still editable','Opaque control']
         assert not document.xpath('//v:imagedata',namespaces=NS)
+
+
+@pytest.mark.parametrize('format,endpoint,mime',[
+    ('pptx','export','presentationml.presentation'),
+    ('docx','export-docx','wordprocessingml.document'),
+])
+def test_export_routes_keep_page_order_download_type_and_notices(tmp_path,monkeypatch,format,endpoint,mime):
+    from fastapi.testclient import TestClient
+    from urllib.parse import unquote
+    from backend.app import app
+    from backend import export_service
+    project=store.create('export-route')
+    for index in (0,1):
+        store.save_page(project,PageScene(index=index,width=200,height=100,original='x',status='ready'))
+    output=tmp_path/f'output.{format}';output.write_bytes(b'download')
+    output.with_suffix('.report.json').write_text(json.dumps({'warnings':['请核对字形']}),'utf-8')
+    def build(pid,pages,format):
+        assert pid==project and [page.index for page in pages]==[1,0]
+        assert format==output.suffix[1:]
+        return output
+    monkeypatch.setattr(export_service,'create_export',build)
+    response=TestClient(app).post(f'/api/projects/{project}/{endpoint}',json={'pages':[1,0,1]})
+    assert response.status_code==200 and response.content==b'download'
+    assert response.headers['content-type']=='application/vnd.openxmlformats-officedocument.'+mime
+    assert f'LayerDeck.{format}' in response.headers['content-disposition']
+    assert unquote(response.headers.get('X-LayerDeck-Notice',''))==('请核对字形' if format=='docx' else '')
+
+
+@pytest.mark.parametrize('endpoint',['export','export-docx'])
+def test_both_export_routes_reject_active_jobs_without_starting_export(monkeypatch,endpoint):
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend import export_service
+    project=store.create('busy-export')
+    store.save_page(project,PageScene(index=0,width=200,height=100,original='x',status='ready'))
+    with store.db() as c:
+        c.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)',(uid(),project,'{}','running',0,'busy',0,0))
+    def forbidden(*args,**kwargs):raise AssertionError('A running page must never be exported')
+    monkeypatch.setattr(export_service,'create_export',forbidden)
+    response=TestClient(app).post(f'/api/projects/{project}/{endpoint}',json={'pages':[0]})
+    assert response.status_code==409

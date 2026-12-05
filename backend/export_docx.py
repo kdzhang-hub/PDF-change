@@ -8,6 +8,7 @@ from lxml import etree as E
 from PIL import Image
 from .store import asset_path
 from .image_assets import png_bytes
+from .gradients import shape_gradient_stops
 
 NS={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
     'r':'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
@@ -110,8 +111,8 @@ def text_effects(properties,layer):
         color(shadow,effect.color,effect.opacity*layer.opacity)
 
 
-def rotated_textbox(paragraph,layer,z,identity,x,y):
-    """Modern Word shapes rotate glyphs with their frame; VML does not."""
+def drawing_shape(paragraph,layer,z,identity,x,y,textbox=False):
+    """Shared anchored DrawingML frame; callers retain their own content."""
     drawing=node('w:drawing',node('w:r',paragraph))
     anchor=node('wp:anchor',drawing,distT=0,distB=0,distL=0,distR=0,simplePos=0,
                 relativeHeight=word_z_order(z),behindDoc=0,locked=0,layoutInCell=0,allowOverlap=1)
@@ -126,10 +127,16 @@ def rotated_textbox(paragraph,layer,z,identity,x,y):
     node('wp:cNvGraphicFramePr',anchor)
     graphic=node('a:graphic',anchor);data=node('a:graphicData',graphic,uri=NS['wps'])
     shape=node('wps:wsp',data)
-    node('wps:cNvSpPr',shape,**({} if layer.text_fit=='shape' else {'txBox':1}))
+    node('wps:cNvSpPr',shape,**({'txBox':1} if textbox else {}))
     properties=node('wps:spPr',shape)
     transform=node('a:xfrm',properties,rot=round((layer.rotation%360)*60000))
     node('a:off',transform,x=0,y=0);node('a:ext',transform,cx=width,cy=height)
+    return shape,properties
+
+
+def rotated_textbox(paragraph,layer,z,identity,x,y):
+    """Modern Word shapes rotate glyphs with their frame; VML does not."""
+    shape,properties=drawing_shape(paragraph,layer,z,identity,x,y,textbox=layer.text_fit!='shape')
     node('a:avLst',node('a:prstGeom',properties,prst='rect'))
     node('a:noFill',properties);node('a:noFill',node('a:ln',properties))
     content=node('w:txbxContent',node('wps:txbx',shape))
@@ -138,6 +145,61 @@ def rotated_textbox(paragraph,layer,z,identity,x,y):
     if layer.text_fit=='shape':node('a:avLst',node('a:prstTxWarp',body,prst='textPlain'))
     node('a:noAutofit',body)
     return content
+
+
+def gradient_shape(paragraph,layer,z,identity,x,y):
+    """Word must expose gradient stops, not just render a legacy VML fill."""
+    shape,properties=drawing_shape(paragraph,layer,z,identity,x,y)
+    geometry=node('a:custGeom',properties)
+    for tag in ('a:avLst','a:gdLst','a:ahLst','a:cxnLst'):node(tag,geometry)
+    node('a:rect',geometry,l=0,t=0,r='r',b='b')
+    path=node('a:path',node('a:pathLst',geometry),w=max(1,round(layer.width*1000)),h=max(1,round(layer.height*1000)),fill='norm',stroke='1' if layer.stroke else '0')
+    for command in layer.path:
+        item=node({'M':'a:moveTo','L':'a:lnTo','C':'a:cubicBezTo','Z':'a:close'}[command.op],path)
+        for i in range(0,len(command.points),2):node('a:pt',item,x=round(command.points[i]*1000),y=round(command.points[i+1]*1000))
+    gradient=node('a:gradFill',properties,rotWithShape=1);stops=node('a:gsLst',gradient)
+    for position,value in shape_gradient_stops(layer):
+        rgb=node('a:srgbClr',node('a:gs',stops,pos=round(position*100000)),val=value[1:])
+        node('a:alpha',rgb,val=round(layer.opacity*layer.fill_opacity*100000))
+    node('a:lin',gradient,ang=round((layer.fill_gradient_angle%360)*60000),scaled=0)
+    line=node('a:ln',properties,w=round(layer.stroke_width*12700))
+    if layer.stroke:
+        rgb=node('a:srgbClr',node('a:solidFill',line),val=layer.stroke[1:]);node('a:alpha',rgb,val=round(layer.opacity*layer.stroke_opacity*100000))
+    else:node('a:noFill',line)
+    node('a:effectLst',properties)
+    node('a:noAutofit',node('wps:bodyPr',shape,rot=0,vert='horz',wrap='none',lIns=0,tIns=0,rIns=0,bIns=0,anchor='t',upright=0))
+
+
+def textbox_content(project,content,layer,shape_identity):
+    """Write editable paragraphs for both VML and rotated DrawingML boxes."""
+    layout=layer.text_layout.docx if layer.text_layout else None
+    for line in layer.text.split('\n'):
+        paragraph=node('w:p',content);prop=node('w:pPr',paragraph)
+        node('w:spacing',prop,**{'w:before':0,'w:after':0,'w:line':round(layer.font_size*24),'w:lineRule':'exact'})
+        if layer.font_asset:
+            from .font_assets import metadata
+            inset=metadata(project,layer.font_asset,layer.font).get('word_padding_em',.05)
+            prop.find('{'+NS['w']+'}spacing').set('{'+NS['w']+'}before',str(round(layer.font_size*inset*20)))
+        node('w:contextualSpacing',prop,**{'w:val':0})
+        # OCR spacing is measured on Word's natural output, including its
+        # automatic East Asian spacing. Digital PDF layout has explicit metrics.
+        if layout and layer.source!='local-ocr':
+            node('w:autoSpaceDE',prop,**{'w:val':0})
+            node('w:autoSpaceDN',prop,**{'w:val':0})
+        for character_index,piece in enumerate(list(line) if layout else [line]):
+            run=node('w:r',paragraph);rp=node('w:rPr',run)
+            node('w:rFonts',rp,**{'w:ascii':layer.font,'w:hAnsi':layer.font,'w:eastAsia':layer.font,'w:cs':layer.font})
+            node('w:color',rp,**{'w:val':layer.color[1:]})
+            for tag in ('w:sz','w:szCs'):node(tag,rp,**{'w:val':max(1,round(layer.font_size*2))})
+            if layer.bold:node('w:b',rp);node('w:bCs',rp)
+            if layer.italic:node('w:i',rp);node('w:iCs',rp)
+            spacing=layout.spacing[character_index] if layout else layer.char_spacing
+            if spacing:node('w:spacing',rp,**{'w:val':round(spacing*20)})
+            if layer.font_asset and layer.text_fit=='shape':
+                # Word textPlain needs an explicit width for the embedded font.
+                node('w:fitText',rp,**{'w:val':max(1,round(layer.width*20)),'w:id':shape_identity})
+            text_effects(rp,layer)
+            text=node('w:t',run);text.set('{http://www.w3.org/XML/1998/namespace}space','preserve');text.text=piece
 
 
 def export_docx(project,pages,output):
@@ -164,6 +226,9 @@ def export_docx(project,pages,output):
                 x+=math.cos(angle)*dx-math.sin(angle)*dy
                 y+=math.sin(angle)*dx+math.cos(angle)*dy
             style=f'position:absolute;margin-left:{x:.4f}pt;margin-top:{y:.4f}pt;width:{layer.width:.4f}pt;height:{layer.height:.4f}pt;z-index:{word_z_order(z)};mso-position-horizontal-relative:page;mso-position-vertical-relative:page;rotation:{layer.rotation:.4f}'
+            if layer.kind=='path' and layer.fill_gradient:
+                shape_identity+=1;gradient_shape(anchor,layer,z,shape_identity,x,y)
+                continue
             shape=None
             as_wordart=native_wordart(layer)
             if as_wordart:
@@ -180,32 +245,7 @@ def export_docx(project,pages,output):
                     shape.set('type','#_x0000_t202')
                     textbox=node('v:textbox',shape,inset='0,0,0,0',style='mso-fit-shape-to-text:f')
                     content=node('w:txbxContent',textbox)
-                for line in layer.text.split('\n'):
-                    paragraph=node('w:p',content);prop=node('w:pPr',paragraph)
-                    node('w:spacing',prop,**{'w:before':0,'w:after':0,'w:line':round(layer.font_size*24),'w:lineRule':'exact'})
-                    if layer.font_asset:
-                        from .font_assets import metadata
-                        inset=metadata(project,layer.font_asset,layer.font).get('word_padding_em',.05)
-                        prop.find('{'+NS['w']+'}spacing').set('{'+NS['w']+'}before',str(round(layer.font_size*inset*20)))
-                    node('w:contextualSpacing',prop,**{'w:val':0})
-                    if layout:
-                        node('w:autoSpaceDE',prop,**{'w:val':0})
-                        node('w:autoSpaceDN',prop,**{'w:val':0})
-                    for character_index,piece in enumerate(list(line) if layout else [line]):
-                        run=node('w:r',paragraph);rp=node('w:rPr',run)
-                        node('w:rFonts',rp,**{'w:ascii':layer.font,'w:hAnsi':layer.font,'w:eastAsia':layer.font,'w:cs':layer.font})
-                        node('w:color',rp,**{'w:val':layer.color[1:]})
-                        for tag in ('w:sz','w:szCs'):node(tag,rp,**{'w:val':max(1,round(layer.font_size*2))})
-                        if layer.bold:node('w:b',rp);node('w:bCs',rp)
-                        if layer.italic:node('w:i',rp);node('w:iCs',rp)
-                        spacing=layout.spacing[character_index] if layout else layer.char_spacing
-                        if spacing:node('w:spacing',rp,**{'w:val':round(spacing*20)})
-                        if layer.font_asset and layer.text_fit=='shape':
-                            # Word textPlain fits height but leaves the embedded
-                            # font's original width unless the whole run is fitted.
-                            node('w:fitText',rp,**{'w:val':max(1,round(layer.width*20)),'w:id':shape_identity})
-                        text_effects(rp,layer)
-                        text=node('w:t',run);text.set('{http://www.w3.org/XML/1998/namespace}space','preserve');text.text=piece
+                textbox_content(project,content,layer,shape_identity)
             elif layer.kind=='image':
                 identity='image'+str(len(media)+1);target=f'media/{identity}.png'
                 image=Image.open(asset_path(project,layer.asset)).convert('RGBA')

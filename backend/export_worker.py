@@ -21,9 +21,21 @@ def build(project,token,format='pptx'):
         from .export_docx import export_docx
         from .word_calibration import prepare
         prepared,report=prepare(project,pages,output.with_suffix('.word-probe'))
+        from .raster_text_registration import register
+        report['raster_registration']=register(project,prepared,'docx',
+                                               {row['id'] for row in report['calibrated']})
         export_docx(project,prepared,temporary)
         output.with_suffix('.report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-    else:export_pptx(project,pages,temporary)
+    else:
+        from .font_calibration import available
+        from .raster_text_registration import eligible,register
+        ids={layer.id for page in pages for layer in page.layers if eligible(layer)}
+        if ids and available():
+            registered=register(project,pages,'pptx',ids,spacing_only=True)
+            if registered:
+                report={'raster_registration':registered}
+                output.with_suffix('.report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+        export_pptx(project,pages,temporary)
     temporary.replace(output)
     return output
 

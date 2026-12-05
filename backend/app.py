@@ -1,12 +1,8 @@
 from __future__ import annotations
-import io
 import json
-import os
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse,quote
-import fitz
 from fastapi import FastAPI,UploadFile,File,HTTPException,Request
 from fastapi.responses import FileResponse,JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -14,7 +10,6 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import store,jobs,local_models,cloud
 from .models import PageScene,ConvertRequest,SplitRequest,CloudRequest,TextRepairRequest,ImageRoleRequest,SplitApplyRequest
 from .extract import prepare
-from .export import export_pptx
 from dotenv import load_dotenv
 load_dotenv(store.ROOT/'.env',override=False)
 
@@ -206,15 +201,47 @@ def asset(project:str,name:str):
     return FileResponse(path)
 
 
-@app.post('/api/projects/{project}/export')
-def export(project:str,req:ConvertRequest):
+@app.post('/api/projects/{project}/image-assets')
+async def upload_image_asset(project:str,file:UploadFile=File(...)):
+    """Store a new asset without overwriting the layer or its edit history."""
+    import io
+    from PIL import Image,ImageOps,UnidentifiedImageError
+    from .imports import IMAGE_FORMATS
+    from .models import uid
+    store.get_project(project)
+    limit=25*1024*1024
+    data=await file.read(limit+1)
+    if len(data)>limit:raise HTTPException(413,'图片超过 25 MB')
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            if source.format not in IMAGE_FORMATS or getattr(source,'n_frames',1)!=1:
+                raise ValueError('请选择一张 PNG、JPEG、WebP、TIFF 或 BMP 图片')
+            if source.width*source.height>36_000_000:raise ValueError('图片超过3600万像素，请先缩小')
+            image=ImageOps.exif_transpose(source).convert('RGBA')
+    except (UnidentifiedImageError,Image.DecompressionBombError,OSError) as exc:
+        raise ValueError('无法读取替换图片') from exc
+    name='replacement-'+uid()+'.png'
+    image.save(store.asset_path(project,name),format='PNG')
+    return {'asset':name,'width':image.width,'height':image.height}
+
+
+def export_response(project,req,format):
     pages=[store.get_page(project,i) for i in dict.fromkeys(req.pages)]
     with store.db() as c:
         if c.execute("SELECT 1 FROM jobs WHERE project=? AND status IN ('queued','running')",(project,)).fetchone():
             raise HTTPException(409,'页面正在处理，请完成或取消后导出')
     from .export_service import create_export
-    out=create_export(project,pages)
-    return FileResponse(out,filename='LayerDeck.pptx',media_type='application/vnd.openxmlformats-officedocument.presentationml.presentation')
+    out=create_export(project,pages,format=format)
+    report_path=out.with_suffix('.report.json')
+    warnings=json.loads(report_path.read_text('utf-8')).get('warnings',[]) if format=='docx' and report_path.is_file() else []
+    headers={'X-LayerDeck-Notice':quote('；'.join(warnings),safe='')} if warnings else None
+    mime='wordprocessingml.document' if format=='docx' else 'presentationml.presentation'
+    return FileResponse(out,filename=f'LayerDeck.{format}',media_type='application/vnd.openxmlformats-officedocument.'+mime,headers=headers)
+
+
+@app.post('/api/projects/{project}/export')
+def export(project:str,req:ConvertRequest):
+    return export_response(project,req,'pptx')
 
 
 @app.get('/api/budget')
@@ -223,16 +250,7 @@ def budget(): return store.budget()
 
 @app.post('/api/projects/{project}/export-docx')
 def export_word(project:str,req:ConvertRequest):
-    pages=[store.get_page(project,i) for i in dict.fromkeys(req.pages)]
-    with store.db() as c:
-        if c.execute("SELECT 1 FROM jobs WHERE project=? AND status IN ('queued','running')",(project,)).fetchone():
-            raise HTTPException(409,'页面正在处理，请完成或取消后导出')
-    from .export_service import create_export
-    out=create_export(project,pages,format='docx')
-    report_path=out.with_suffix('.report.json')
-    warnings=json.loads(report_path.read_text('utf-8')).get('warnings',[]) if report_path.is_file() else []
-    headers={'X-LayerDeck-Notice':quote('；'.join(warnings),safe='')} if warnings else None
-    return FileResponse(out,filename='LayerDeck.docx',media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',headers=headers)
+    return export_response(project,req,'docx')
 
 
 dist=store.ROOT/'frontend'/'dist'

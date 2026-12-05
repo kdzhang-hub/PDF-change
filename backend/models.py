@@ -100,6 +100,9 @@ class LayerElement(Model):
     italic: bool = False
     color: str = Field(default='#172033', pattern=r'^#[0-9a-fA-F]{6}$')
     fill: str | None = Field(default=None, pattern=r'^#[0-9a-fA-F]{6}$')
+    fill_gradient: list[str] = Field(default_factory=list,max_length=8)
+    fill_gradient_positions: list[float] = Field(default_factory=list,max_length=8)
+    fill_gradient_angle: float = Field(default=90,ge=0,le=360)
     stroke: str | None = Field(default=None, pattern=r'^#[0-9a-fA-F]{6}$')
     stroke_width: float = Field(default=1, ge=0, le=1000)
     fill_opacity: float = Field(default=1, ge=0, le=1)
@@ -125,7 +128,7 @@ class LayerElement(Model):
     recognized_text: str = Field(default='',max_length=4000)
     content_role: Literal['auto','logo','content'] = 'auto'
 
-    @field_validator('text_gradient')
+    @field_validator('text_gradient','fill_gradient')
     @classmethod
     def gradient_colors(cls,values):
         if values and len(values)<2:raise ValueError('渐变至少需要两个色点')
@@ -145,6 +148,10 @@ class LayerElement(Model):
         values=self.text_gradient_positions
         if values and (len(values)!=len(self.text_gradient) or any(not 0<=v<=1 for v in values) or values!=sorted(values)):
             raise ValueError('渐变色点位置必须递增，且与颜色数量相同')
+        values=self.fill_gradient_positions
+        if self.fill_gradient and self.kind!='path':raise ValueError('图形渐变仅支持原生图形')
+        if values and (len(values)!=len(self.fill_gradient) or any(not 0<=v<=1 for v in values) or values!=sorted(values)):
+            raise ValueError('图形渐变色点位置必须递增，且与颜色数量相同')
         return self
 
 

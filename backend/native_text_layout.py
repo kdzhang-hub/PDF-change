@@ -6,7 +6,6 @@ The canonical positions and measured native formatting live in the same scene.
 import json
 import os
 import subprocess
-from pathlib import Path
 
 import fitz
 import numpy as np
@@ -25,8 +24,12 @@ def eligible(layer,force=False):
             and not layer.font_asset and not layer.text_gradient and not layer.stroke and not layer.text_shadow)
 
 
-def source_positions(page,layer):
-    spans=[s for b in page.get_text('rawdict')['blocks'] if b['type']==0 for l in b['lines'] for s in l['spans']]
+def source_spans(page):
+    return [s for b in page.get_text('rawdict')['blocks'] if b['type']==0 for l in b['lines'] for s in l['spans']]
+
+
+def source_positions(page,layer,spans=None):
+    if spans is None:spans=source_spans(page)
     matches=[s for s in spans if ''.join(c['c'] for c in s['chars'])==layer.text]
     if not matches:return None
     span=min(matches,key=lambda s:abs(s['bbox'][0]-layer.x)+abs(s['bbox'][1]-layer.y))
@@ -117,9 +120,11 @@ def calibrate(project,page,force=False):
     if not source.exists() or not any(eligible(l,force) for l in page.layers):return page,[]
     candidate=page.model_copy(deep=True);targets=[];needed=set();preserved={kind:{} for kind in ('pptx','docx')};initial={kind:{} for kind in ('pptx','docx')}
     with fitz.open(source) as pdf:
+        source_page=pdf[page.index]
+        spans=source_spans(source_page)
         for layer in candidate.layers:
             if not eligible(layer,force):continue
-            positions=source_positions(pdf[page.index],layer)
+            positions=source_positions(source_page,layer,spans)
             if positions is None:continue
             if layer.text_layout is None:
                 layer.text_layout=TextLayout(text=layer.text,font=layer.font,font_size=layer.font_size,
