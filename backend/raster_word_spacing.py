@@ -6,13 +6,13 @@ from .models import NativeTextLayout, TextLayout
 from .layout_quality import corrected_spacing
 
 
-def actual_origins(lines, layer, kind='docx'):
+def actual_origins(lines, layer, kind='docx', wide=False):
     indices = [i for i, char in enumerate(layer.text) if not char.isspace()]
     if not 12 <= len(indices) <= 100:
         return None
     text = ''.join(layer.text[i] for i in indices)
     x, y, right, bottom = layer.source_ink_bbox
-    left_tolerance=layer.font_size*(.68 if kind=='pptx' else .5)
+    left_tolerance=layer.font_size*(.8 if wide else .68 if kind=='pptx' else .5)
     nearby = [points for found, points in lines
               if found == text and abs(points[0,0]-x) < left_tolerance
               and y < points[0,1] < bottom + layer.font_size*.15
@@ -25,10 +25,10 @@ def actual_origins(lines, layer, kind='docx'):
     return indices, points
 
 
-def score_envelopes(reference, rendered, box, origins, font_size, scale, vertical=0):
+def score_envelopes(reference, rendered, box, origins, font_size, scale, vertical=0, wide=False):
     """Correlate printed glyph cells over a small shared neighborhood."""
     x, y, right, bottom = (round(v*scale) for v in box)
-    radius = round(min(4.5, .46*font_size)*scale)
+    radius = round((min(10,.98*font_size) if wide else min(4.5,.46*font_size))*scale)
     top = max(0,y-scale)
     end = min(reference.shape[0],bottom+scale)
     if (radius<3 or x<radius or right+radius>=reference.shape[1] or end-top<7
@@ -60,15 +60,17 @@ def score_envelopes(reference, rendered, box, origins, font_size, scale, vertica
     return values, observed, radius
 
 
-def best_path(scores, radius, scale):
+def best_path(scores, radius, scale, breaks=()):
     """Find an ordered set of nearby shifts and discourage single-glyph jumps."""
     x = np.arange(-radius,radius+1)
     distance = np.abs(x[:,None]-x)
-    penalties = np.where(distance <= 2.0*scale, distance*(.1/scale),np.inf)
+    change=distance*(.1/scale)
+    penalties = np.where(distance <= 2.0*scale,change,np.inf)
+    flexible = np.where(distance <= 6.0*scale,change*.72,np.inf)
     states = scores[0].copy()
     steps = []
-    for row in scores[1:]:
-        options = states[:,None]-penalties
+    for index,row in enumerate(scores[1:],1):
+        options = states[:,None]-(flexible if index in breaks else penalties)
         previous = np.argmax(options,axis=0)
         steps.append(previous)
         states = row+options[previous,np.arange(len(row))]
@@ -97,11 +99,11 @@ def vertical_alignment(reference,rendered,box,scale):
     return radius-row if score>=.82 and score-scores[radius,0]>=.025 else 0
 
 
-def registered_shifts(evidence,scale):
+def registered_shifts(evidence,scale,breaks=()):
     if evidence is None:
         return None
     scores,observed,radius=evidence
-    chosen=best_path(scores,radius,scale)
+    chosen=best_path(scores,radius,scale,breaks)
     measured=float(scores[observed,chosen[observed]].mean())
     baseline=float(scores[observed].mean(axis=0).max())
     if measured<.64 or measured-baseline<.05:
@@ -109,20 +111,25 @@ def registered_shifts(evidence,scale):
     return (chosen-radius)/scale,baseline,measured
 
 
-def estimate(reference, rendered, layer, lines, scale, kind='docx'):
+def estimate(reference, rendered, layer, lines, scale, kind='docx', *, wide=False):
     if layer.font_size < 7 or layer.source_ink_bbox[2]-layer.source_ink_bbox[0]<layer.font_size*8:
         return None
-    matched = actual_origins(lines,layer,kind)
+    matched = actual_origins(lines,layer,kind,wide)
     if matched is None:
         return None
     indices, points = matched
+    marks='|｜:：+＋/／—_“”《》'
+    breaks={i for i,(a,b) in enumerate(zip(indices,indices[1:]),1)
+            if layer.text[a] in marks or layer.text[b] in marks or b-a>1} if wide else set()
+    if wide and not breaks:
+        return None
     args=(reference,rendered,layer.source_ink_bbox,points[:,0],layer.font_size,scale)
-    candidate=registered_shifts(score_envelopes(*args),scale)
+    candidate=registered_shifts(score_envelopes(*args,wide=wide),scale,breaks)
     vertical=0
-    if candidate is None and kind=='pptx':
+    if candidate is None and (kind=='pptx' or wide):
         vertical=vertical_alignment(reference,rendered,layer.source_ink_bbox,scale)
         if vertical:
-            candidate=registered_shifts(score_envelopes(*args,vertical=vertical),scale)
+            candidate=registered_shifts(score_envelopes(*args,vertical=vertical,wide=wide),scale,breaks)
     if candidate is None:
         return None
     shifts,best_global,measured=candidate

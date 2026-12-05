@@ -62,6 +62,20 @@ def fit_measurement(layer,bounds,probe_size):
     return result
 
 
+def style_candidate(layer,step,flip_weight):
+    """Make a bounded native Word trial on the current fitted text box."""
+    left,top,right,_=layer.source_ink_bbox
+    size=layer.font_size+step
+    ratio=size/layer.font_size
+    gaps=max(1,len(layer.text)-1)
+    width=right-left
+    tracking=(width-(width-layer.char_spacing*gaps)*ratio)/gaps
+    limit=size*.2
+    return layer.model_copy(update={'font_size':size,'bold':not layer.bold if flip_weight else layer.bold,
+        'x':left+(layer.x-left)*ratio,'y':top+(layer.y-top)*ratio,
+        'char_spacing':max(-limit,min(limit,tracking))})
+
+
 def prepare(project,pages,folder):
     copies=[page.model_copy(deep=True) for page in pages]
     targets=[layer for page in copies for layer in page.layers if target(layer)]

@@ -3,6 +3,7 @@ import io
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -11,6 +12,46 @@ from backend.app import app
 from backend.flat_layout import restore
 from backend.models import LayerElement,PageScene
 from backend.raster import read_image,save_image
+
+
+@pytest.mark.parametrize('angle',[0,90])
+def test_visible_page_margins_recover_a_movable_gradient_and_clean_decorations(tmp_path,monkeypatch,angle):
+    monkeypatch.setattr(store,'DATA',tmp_path/'data')
+    store.init()
+    project=store.create('gradient page')
+    h,w=540,420
+    values=(np.arange(w)+.5)/w if angle==0 else (np.arange(h)+.5)/h
+    start=np.array([239,248,252])
+    end=np.array([190,218,242])
+    shades=np.rint(start+values[:,None]*(end-start)).astype(np.uint8)
+    base=np.broadcast_to(shades[None,:,:] if angle==0 else shades[:,None,:],(h,w,3))
+    rgb=base.copy()
+    blue=(37,62,112)
+    cv2.fillPoly(rgb,[np.array([[44,150],[406,150],[406,155],[135,155],[126,172],[44,172]])],blue)
+    cv2.fillPoly(rgb,[np.array([[20,240],[26,246],[20,252],[14,246]])],(0,0,0))
+    patch=rgb[40:142,300:376]
+    patch[:]=(45,79,143)
+    patch[12:88,16:62]=(222,175,88)
+    badge=rgb[192:216,18:42]
+    badge[:]=blue
+    badge[7:17,7:17]=(255,255,255)
+    rgb[313:405,148:151]=(101,91,88)  # Unsupported object stays available for manual correction.
+    original=np.dstack([rgb,np.full((h,w),255,np.uint8)])
+    layer=LayerElement(kind='image',name='gradient',width=w,height=h,x=0,y=0,source='image-input')
+    parts=restore(project,layer,original)
+    found=parts[0]
+    assert found.fill_gradient==['#eff8fc','#bedaf2']
+    assert found.fill_gradient_angle==angle and found.needs_review
+    assert len([p for p in parts if p.source=='local-flat-shape'])==2
+    restored=next(p for p in parts if p.source=='local-flat-picture')
+    icon=next(p for p in parts if p.source=='local-flat-icon')
+    assert np.array_equal(read_image(project,restored.asset)[:,:,:3],patch)
+    assert np.array_equal(read_image(project,icon.asset)[:,:,:3],badge)
+    residual=next(p for p in parts if p.source=='local-flat-detail')
+    alpha=read_image(project,residual.asset)[:,:,3]
+    assert not alpha[40:142,300:376].any() and not alpha[150:173,44:407].any()
+    assert not alpha[192:216,18:42].any()
+    assert alpha[320,149]==255
 
 
 def test_opaque_page_keeps_rectangular_photo_and_icon_whole(tmp_path,monkeypatch):

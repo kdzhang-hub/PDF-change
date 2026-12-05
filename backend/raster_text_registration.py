@@ -21,6 +21,7 @@ class Proposal:
     before: float
     after: float
     method: str
+    variant: str = ''
 
 
 def estimate_offset(reference,rendered,box,pixels_per_point,max_shift):
@@ -106,10 +107,10 @@ def confirm_gain(reference,before,after,box,scale):
     return (original,revised) if revised-original>=.01 else None
 
 
-def verify_layout(project,probes,submitted,baseline,proposals,kind,folder,export):
+def verify_layout(project,probes,submitted,baseline,proposals,kind,folder,export,*,refine_style=True):
     groups={}
     for proposal in proposals:
-        groups.setdefault((proposal.page,proposal.method),[]).append(proposal)
+        groups.setdefault((proposal.page,proposal.variant or proposal.method),[]).append(proposal)
     trials=[]
     for (index,_),rows in groups.items():
         page=probes[index]
@@ -119,6 +120,7 @@ def verify_layout(project,probes,submitted,baseline,proposals,kind,folder,export
         trials.append(trial)
     result=render(project,trials,kind,folder,export)
     accepted={}
+    recenter={}
     with fitz.open(result) as rerendered:
         if len(rerendered)!=len(trials):
             return accepted
@@ -133,7 +135,68 @@ def verify_layout(project,probes,submitted,baseline,proposals,kind,folder,export
                 gain=confirm_gain(ref,before,after,row.layer.source_ink_bbox,scale)
                 if gain and (layer_id not in accepted or gain[1]>accepted[layer_id][1][1]):
                     accepted[layer_id]=(row,gain)
+                    recenter.pop(layer_id,None)
+                    if refine_style and row.method=='word_style':
+                        move=estimate_offset(ref,after,row.layer.source_ink_bbox,scale,
+                                             min(1.45,row.revised.font_size*.13))
+                        if move and move[3]-move[2]>=.06:
+                            dx,dy,original,revised=move
+                            adjusted=row.revised.model_copy(update={'x':row.revised.x+dx,'y':row.revised.y+dy})
+                            recenter[layer_id]=Proposal(index,row.layer,adjusted,original,revised,row.method,
+                                                        row.variant+'-position')
+    if recenter:
+        try:
+            improved=verify_layout(project,probes,submitted,baseline,list(recenter.values()),kind,
+                                   folder.with_name(folder.name+'-position'),export,refine_style=False)
+        except (OSError,ValueError,RuntimeError,cv2.error,subprocess.SubprocessError):
+            improved={}
+        for layer_id,choice in improved.items():
+            if choice[1][1]-accepted[layer_id][1][1]>=.01:
+                accepted[layer_id]=choice
     return accepted
+
+
+def propose_word_styles(project,probes,candidates,submitted,folder,export):
+    """Measure nearby native sizes and weight before approving them on the page."""
+    from .native_text_layout import native_lines
+    from .raster_word_spacing import estimate
+    from .word_calibration import style_candidate
+
+    variants=[]
+    work=[]
+    for n,(step,bold) in enumerate(((.5,False),(.5,True),(1.,True))):
+        for index,(page,targets) in enumerate(candidates):
+            adjusted={l.id:style_candidate(l,step,bold) for l in targets
+                      if 7.5<=l.font_size<=16 and 12<=len(l.text)<=100}
+            if not adjusted:
+                continue
+            preview=probes[index].model_copy()
+            preview.layers=[adjusted.get(l.id,l) for l in preview.layers]
+            variants.append(preview)
+            work.append((index,page,{l.id:l for l in targets if l.id in adjusted},adjusted,n))
+    if not variants:
+        return []
+    result=render(project,variants,'docx',folder,export)
+    proposals=[]
+    with fitz.open(result) as rendered:
+        if len(rendered)!=len(work):
+            return []
+        for reading,(index,page,original,adjusted,n) in zip(rendered,work,strict=True):
+            source=submitted[page.index]
+            if any(abs(r.width-page.width)>.12 or abs(r.height-page.height)>.12 for r in (source.rect,reading.rect)):
+                continue
+            reference=gray(source,3)
+            actual=raster_pair(reference,gray(reading,3))
+            lines=native_lines(reading)
+            for layer_id,layer in adjusted.items():
+                measured=estimate(reference,actual,layer,lines,3,'docx')
+                if measured is None:
+                    measured=estimate(reference,actual,layer,lines,3,'docx',wide=True)
+                before=after=0.
+                if measured:
+                    layer.text_layout,before,after=measured
+                proposals.append(Proposal(index,original[layer_id],layer,before,after,'word_style',f'font-{n}'))
+    return proposals
 
 
 def register(project,pages,kind,only_ids,*,spacing_only=False):
@@ -200,8 +263,25 @@ def register(project,pages,kind,only_ids,*,spacing_only=False):
                                 layout,before,after=measured
                                 revised=layer.model_copy(update={'text_layout':layout})
                                 proposals.append(Proposal(index,layer,revised,before,after,'glyph_spacing'))
+                        if kind=='docx':
+                            measured=estimate_spacing(reference,actual,layer,lines,scale,kind,wide=True)
+                            if measured:
+                                layout,before,after=measured
+                                revised=layer.model_copy(update={'text_layout':layout})
+                                proposals.append(Proposal(index,layer,revised,before,after,'glyph_spacing','nearby-spacing'))
+                ordinary=list(proposals)
+                if kind=='docx':
+                    try:
+                        proposals.extend(propose_word_styles(project,probes,candidates,submitted,folder/'style',export))
+                    except (OSError,ValueError,RuntimeError,cv2.error,subprocess.SubprocessError):
+                        pass
                 if use_spacing and proposals:
-                    verified=verify_layout(project,probes,submitted,rendered,proposals,kind,folder/'after',export)
+                    try:
+                        verified=verify_layout(project,probes,submitted,rendered,proposals,kind,folder/'after',export)
+                    except (OSError,ValueError,RuntimeError,cv2.error,subprocess.SubprocessError):
+                        if proposals==ordinary or not ordinary:
+                            raise
+                        verified=verify_layout(project,probes,submitted,rendered,ordinary,kind,folder/'ordinary',export)
     except (OSError,ValueError,RuntimeError,cv2.error,subprocess.SubprocessError):
         return []
     measurements=[]
@@ -210,18 +290,25 @@ def register(project,pages,kind,only_ids,*,spacing_only=False):
         layer=row.layer
         dx=row.revised.x-layer.x
         dy=row.revised.y-layer.y
-        spacing=row.method=='glyph_spacing'
+        spacing=row.revised.text_layout is not None
         if spacing:
             shift_x,shift_y=getattr(row.revised.text_layout,kind).offset
             dx+=shift_x
             dy+=shift_y
         layer.x=row.revised.x
         layer.y=row.revised.y
+        layer.font_size=row.revised.font_size
+        layer.bold=row.revised.bold
+        layer.char_spacing=row.revised.char_spacing
         layer.text_layout=row.revised.text_layout
-        note='已按原图字形校准局部字距' if spacing else '已按原图字形局部匹配校准位置'
+        note={'word_style':'已在本机 Word 按原稿复核字号及字重',
+              'glyph_spacing':'已按原图字形校准局部字距',
+              'position':'已按原图字形局部匹配校准位置'}[row.method]
         if note not in layer.notes:
             layer.notes.append(note)
         measurement={'id':layer.id,'dx':dx,'dy':dy,'before':row.before,'after':row.after,'method':row.method}
+        if row.variant:
+            measurement['variant']=row.variant
         if gain:
             measurement['rendered_ssim_before'],measurement['rendered_ssim_after']=gain
         measurements.append(measurement)
